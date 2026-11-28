@@ -358,8 +358,16 @@ class TestPlan(Zaklad):
 
     def test_automat_mimo_obsahu_zastavi(self):
         self.bot_commit({'build.py': FALOSNY_BUILD + '\n# zmena\n'})
-        with self.assertRaises(fn.Zastavene):
+        with self.assertRaises(fn.Zastavene) as k:
             self.priprav('auto')
+        self.assertIn('mení aj súbory mimo obsah/ (build.py)', str(k.exception))
+
+    def test_prekrytie_odmietne_cestu_mimo_obsahu(self):
+        # druhá poistka: aj keby sa cesta mimo obsah/ dostala do zoznamu, prekrytie ju nezapíše
+        with self.assertRaises(fn.Zastavene):
+            fn.prekry_obsah(self.r.cesta, self.r.head(), {'build.py'}, Path(self.tmp) / 'nikam')
+        with self.assertRaises(fn.Zastavene):
+            fn.prekry_obsah(self.r.cesta, self.r.head(), {'obsah/../build.py'}, Path(self.tmp) / 'nikam')
 
     def test_zlucenie_zastavi(self):
         self.r.g(self.r.cesta, 'checkout', '-q', '-b', 'vetva')
