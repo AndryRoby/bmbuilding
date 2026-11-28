@@ -1,9 +1,8 @@
 # Obsah webu z arling-obsah: stiahne realizácie, novinky a fotky z Facebooku a zo správy do obsah/, uloží zmenu do main,
-# zostaví web a nasadí GitHub Pages.
+# zostaví web a nasadí náhľad na GitHub Pages (https://arling.sk/bmbuilding/, noindex).
 # Premenná repozitára OBSAH_API, napríklad https://arling-obsah.<subdoména>.workers.dev/api/bmbuilding (verejné API, bez tajomstva).
-# Nasadzuje len GitHub Pages. Pri ceste FTP na WebHouse ide ostrý web na doménu ručne (build.py --hosting apache
-# a WinSCP, postup SPUSTENIE-FTP.md v priečinku klienta): úloha FTP tu zámerne nie je, lebo súbory nahraté jedným
-# FTP účtom smie na WebHouse meniť len ten účet a prvý beh by išiel neoverený rovno na ostrý web.
+# Ostrý web https://bmbuilding.sk/ je od 26. 11. 2026 na hostingu WebHouse a nahráva ho úloha ftp (nižšie, od 28. 11.
+# 2026, nastroje/ftp_nahraj.py, postup SPUSTENIE-FTP.md v priečinku klienta, časti 8 a 9).
 name: Obsah
 
 on:
@@ -15,6 +14,16 @@ on:
         description: "Bez účinku od sťahovača verzie 2 (podľa chýbania v API sa nič nemaže)"
         type: boolean
         default: false
+      ftp:
+        description: "bmbuilding.sk: auto (len s FTP_NAHRAVANIE=zapnute), bez-prihlasenia (plán), sucho (prihlási sa, vypíše zmeny, nič nenahrá), ostro (nahrá)"
+        type: choice
+        options: [auto, bez-prihlasenia, sucho, ostro]
+        default: auto
+      ftp_kod:
+        description: "bmbuilding.sk: schvaleny (kód z naposledy nahratého commitu a nový obsah) alebo head (aj dizajn a opravy, len po súhlase Andreja)"
+        type: choice
+        options: [schvaleny, head]
+        default: schvaleny
   push:
     branches: [main]
 
@@ -36,6 +45,7 @@ jobs:
     outputs:
       zmena: ${{ steps.ulozit.outputs.zmena }}
       sha: ${{ steps.ulozit.outputs.sha }}
+      ftp_treba: ${{ steps.ftp.outputs.treba }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -89,6 +99,21 @@ jobs:
           fi
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
+      # Úloha ftp beží sama len pri zmene obsahu od posledného nahratia na bmbuilding.sk: strom obsah/ v HEAD iný ako
+      # obsah_strom v .github/ftp/stav.json (len git a súbor z checkoutu, bez siete a bez tajomstva). Bez stavu ano:
+      # úloha ftp potom skončí chybou, že stav chýba (zlyhanie je vidno, nič sa nenahrá).
+      - name: Zistiť zmenu obsahu proti bmbuilding.sk
+        id: ftp
+        shell: bash
+        run: |
+          strom=$(git rev-parse HEAD:obsah)
+          nahrany=$(python -c 'import json, sys; sys.stdout.write(str(json.load(open(".github/ftp/stav.json", encoding="utf-8")).get("obsah_strom", "")))' || true)
+          if [ -n "$nahrany" ] && [ "$strom" = "$nahrany" ]; then
+            echo "treba=nie" >> "$GITHUB_OUTPUT"
+          else
+            echo "treba=ano" >> "$GITHUB_OUTPUT"
+          fi
+
   nasadenie:
     needs: obsah
     if: github.event_name != 'schedule' || needs.obsah.outputs.zmena == 'ano'
@@ -136,3 +161,57 @@ jobs:
       - name: Nasadiť GitHub Pages
         id: nasadit
         uses: actions/deploy-pages@v4
+
+  # Nahratie na bmbuilding.sk (WebHouse, FTP s explicitným TLS; Fable 28. 11. 2026, nastroje/ftp_nahraj.py): len súbory
+  # zmenené proti .github/ftp/stav.json, nič nemaže, .htaccess posledný, každý súbor overí SIZE a naživo, potom kontrola
+  # spustenia a nový stav commitom [skip ci]. Sama (schedule, push, dispatch auto) len s premennou FTP_NAHRAVANIE=zapnute
+  # a pri zmene obsahu. Zostava je zo schváleného commitu v stave plus súbory automatu obsahu, takže dizajn a opravy
+  # z iných commitov idú na doménu len ručným behom ftp=ostro a ftp_kod=head po Andrejovom súhlase (SPUSTENIE-FTP.md
+  # časť 8). Ručne: gh workflow run obsah.yml -R AndryRoby/bmbuilding -f ftp=sucho (prihlási sa, vypíše zmeny, nič
+  # nenahrá), -f ftp=ostro (nahrá), -f ftp=bez-prihlasenia (len plán bez hesla). Heslo je len v kroku nahratia
+  # (tajomstvo repozitára FTP_HESLO uloží Andrej), zostava a kontrola bežia bez neho.
+  ftp:
+    needs: obsah
+    if: >-
+      (vars.FTP_NAHRAVANIE == 'zapnute' && needs.obsah.outputs.ftp_treba == 'ano')
+      || (github.event_name == 'workflow_dispatch' && inputs.ftp != 'auto')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Commit stavu nahratia do main (len .github/ftp/); Pages ani OIDC netreba.
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.obsah.outputs.sha }}
+          # celá história: zostava je zo schváleného commitu kódu v stave a z commitov automatu od neho
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Nainštalovať Pillow
+        run: python -m pip install --disable-pip-version-check "pillow==11.3.0"
+
+      - name: Pripraviť zostavu pre FTP
+        id: priprav
+        env:
+          FTP_VSTUP: ${{ inputs.ftp }}
+          FTP_KOD: ${{ inputs.ftp_kod }}
+        run: python nastroje/ftp_nahraj.py priprav --pracovny "$RUNNER_TEMP/bmb-ftp" --rezim "${FTP_VSTUP:-auto}" --kod "${FTP_KOD:-schvaleny}"
+
+      - name: Nahrať zmenené súbory na bmbuilding.sk
+        if: steps.priprav.outputs.nahraj == 'sucho' || steps.priprav.outputs.nahraj == 'ostro'
+        env:
+          FTP_POUZIVATEL: ${{ secrets.FTP_POUZIVATEL }}
+          FTP_HESLO: ${{ secrets.FTP_HESLO }}
+        run: python nastroje/ftp_nahraj.py nahraj --pracovny "$RUNNER_TEMP/bmb-ftp"
+
+      - name: Kontrola spustenia naživo
+        if: steps.priprav.outputs.kontrola == 'ano'
+        run: python nastroje/kontrola_spustenia.py --web "$RUNNER_TEMP/bmb-ftp/web-ftp"
+
+      - name: Uložiť stav nahratia do main
+        if: steps.priprav.outputs.uloz == 'ano'
+        run: python nastroje/ftp_nahraj.py uloz --pracovny "$RUNNER_TEMP/bmb-ftp"

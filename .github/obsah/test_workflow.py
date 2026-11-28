@@ -9,6 +9,12 @@ import unittest
 
 CESTA = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'workflows', 'obsah.yml')
 ULOZIT = 'Uložiť zmenu obsahu do main'
+ZMENA_FTP = 'Zistiť zmenu obsahu proti bmbuilding.sk'
+NAHRAJ = 'Nahrať zmenené súbory na bmbuilding.sk'
+# vstupy workflow_dispatch idú do skriptov len cez tieto premenné prostredia (nikdy ${{ inputs.* }} v run)
+VSTUPY_CEZ_PROSTREDIE = ('POVOL_PRAZDNE:', 'FTP_VSTUP:', 'FTP_KOD:')
+# jediné tajomstvá workflowu: údaje FTP, len v kroku nahratia na bmbuilding.sk (Fable 28. 11. 2026)
+TAJOMSTVA = ['FTP_POUZIVATEL: ${{ secrets.FTP_POUZIVATEL }}', 'FTP_HESLO: ${{ secrets.FTP_HESLO }}']
 # výpis súborov odobratých z obsah/, podľa ktorého brzda ráta (OPONENT.md S1; --no-renames: aj premenovaný súbor)
 VYPIS_ZMAZANYCH = 'git diff --cached --no-renames --name-only --diff-filter=D -- obsah'
 SHA = '0123456789abcdef0123456789abcdef01234567'
@@ -101,14 +107,18 @@ class TestWorkflow(unittest.TestCase):
         with open(CESTA, encoding='utf-8') as f:
             self.text = f.read()
 
-    def test_bez_tajomstiev_a_tokenov(self):
-        self.assertNotIn('secrets.', self.text)
+    def test_tajomstva_len_v_kroku_nahratia(self):
         self.assertNotIn('GITHUB_TOKEN', self.text)
+        riadky = [r.strip() for r in self.text.splitlines() if 'secrets.' in r]
+        self.assertEqual(riadky, TAJOMSTVA)
+        krok = [r.strip() for r in krok_text(self.text, NAHRAJ)]
+        for r in TAJOMSTVA:
+            self.assertIn(r, krok)
 
     def test_vstup_z_dispatch_ide_len_cez_premennu_prostredia(self):
         for riadok in self.text.splitlines():
             if '${{' in riadok and 'inputs.' in riadok:
-                self.assertTrue(riadok.strip().startswith('POVOL_PRAZDNE:'), riadok)
+                self.assertTrue(riadok.strip().startswith(VSTUPY_CEZ_PROSTREDIE), riadok)
 
     def test_kroky_a_poradie(self):
         poradie = ['actions/checkout@', 'actions/setup-python@', '.github/obsah/stiahni.py --api "$OBSAH_API" --obsah obsah',
@@ -155,6 +165,50 @@ class TestWorkflow(unittest.TestCase):
         ulozit = [k for k in d['jobs']['obsah']['steps'] if k.get('name') == ULOZIT][0]
         self.assertEqual(ulozit['shell'], 'bash')
         self.assertEqual(ulozit['run'], krok_run(self.text, ULOZIT))
+        zmena = [k for k in d['jobs']['obsah']['steps'] if k.get('name') == ZMENA_FTP][0]
+        self.assertEqual(zmena['run'], krok_run(self.text, ZMENA_FTP))
+        self.assertEqual(d['jobs']['obsah']['outputs']['ftp_treba'], '${{ steps.ftp.outputs.treba }}')
+
+    def test_struktura_ftp(self):
+        """Úloha ftp (Fable 28. 11. 2026): sama len so zapnutým vypínačom a zmenou obsahu, ručne cez vstup ftp; heslo len
+        v kroku nahratia; zostava, kontrola a stav v tomto poradí; žiadny príkaz na mazanie."""
+        try:
+            import yaml
+        except ImportError:
+            self.skipTest('PyYAML nie je dostupný')
+        d = yaml.safe_load(self.text)
+        vstupy = d.get('on', d.get(True))['workflow_dispatch']['inputs']
+        self.assertEqual(vstupy['ftp']['options'], ['auto', 'bez-prihlasenia', 'sucho', 'ostro'])
+        self.assertEqual(vstupy['ftp']['default'], 'auto')
+        self.assertEqual(vstupy['ftp_kod']['options'], ['schvaleny', 'head'])
+        self.assertEqual(vstupy['ftp_kod']['default'], 'schvaleny')
+        ftp = d['jobs']['ftp']
+        self.assertEqual(ftp['needs'], 'obsah')
+        self.assertEqual(ftp['if'], "(vars.FTP_NAHRAVANIE == 'zapnute' && needs.obsah.outputs.ftp_treba == 'ano') || "
+                                    "(github.event_name == 'workflow_dispatch' && inputs.ftp != 'auto')")
+        self.assertEqual(ftp['permissions'], {'contents': 'write'})
+        self.assertLessEqual(ftp['timeout-minutes'], 30)
+        kroky = ftp['steps']
+        self.assertEqual(kroky[0]['uses'], 'actions/checkout@v4')
+        self.assertEqual(kroky[0]['with'], {'ref': '${{ needs.obsah.outputs.sha }}', 'fetch-depth': 0})
+        prikazy = [k.get('run', '') for k in kroky]
+        poradie = ['ftp_nahraj.py priprav', 'ftp_nahraj.py nahraj', 'kontrola_spustenia.py', 'ftp_nahraj.py uloz']
+        pozicie = [next(i for i, p in enumerate(prikazy) if x in p) for x in poradie]
+        self.assertEqual(pozicie, sorted(pozicie))
+        nahraj = [k for k in kroky if k.get('name') == NAHRAJ][0]
+        self.assertEqual(nahraj['env'], {'FTP_POUZIVATEL': '${{ secrets.FTP_POUZIVATEL }}',
+                                         'FTP_HESLO': '${{ secrets.FTP_HESLO }}'})
+        self.assertEqual(nahraj['if'], "steps.priprav.outputs.nahraj == 'sucho' || steps.priprav.outputs.nahraj == 'ostro'")
+        for k in kroky:
+            if k is not nahraj:
+                self.assertNotIn('secrets.', str(k), k.get('name'))
+        kontrola = [k for k in kroky if 'kontrola_spustenia.py' in k.get('run', '')][0]
+        self.assertEqual(kontrola['if'], "steps.priprav.outputs.kontrola == 'ano'")
+        uloz = [k for k in kroky if 'ftp_nahraj.py uloz' in k.get('run', '')][0]
+        self.assertEqual(uloz['if'], "steps.priprav.outputs.uloz == 'ano'")
+        text_ftp = str(ftp).lower()
+        for zakazane in ('dele ', 'rmd ', 'rm -rf', '--delete', 'delete-files', 'mirror'):
+            self.assertNotIn(zakazane, text_ftp)
 
 
 class TestBrzdaMazania(unittest.TestCase):
@@ -250,6 +304,51 @@ class TestBrzdaMazania(unittest.TestCase):
         self.assertNotEqual(p.returncode, 0, p.stdout)
         self.assertEqual([v for v in volania if v.split()[1] in ('commit', 'pull', 'push')], [])
         self.assertNotIn('zmena=ano', vystupy)
+
+
+class TestZmenaObsahuProtiFtp(unittest.TestCase):
+    """Krok „Zistiť zmenu obsahu proti bmbuilding.sk“ (Fable 28. 11. 2026): treba=nie len pri strome obsah/ rovnakom ako
+    obsah_strom v .github/ftp/stav.json; bez stavu, s poškodeným stavom alebo iným stromom treba=ano. Skript kroku beží
+    v bash s falošným git (vráti strom z premennej), skutočný git sa nespúšťa."""
+
+    @classmethod
+    def setUpClass(cls):
+        with open(CESTA, encoding='utf-8') as f:
+            cls.skript = krok_run(f.read(), ZMENA_FTP)
+
+    def spusti(self, stav):
+        bash = najdi_bash()
+        if not bash:
+            self.skipTest('bash nie je dostupný (Git Bash alebo Linux)')
+        tmp = tempfile.mkdtemp(prefix='obsah-ftp-')
+        self.addCleanup(shutil.rmtree, tmp, True)
+        if stav is not None:
+            os.makedirs(os.path.join(tmp, '.github', 'ftp'))
+            with open(os.path.join(tmp, '.github', 'ftp', 'stav.json'), 'w', encoding='utf-8') as f:
+                f.write(stav)
+        vystup = os.path.join(tmp, 'github_output')
+        open(vystup, 'w', encoding='utf-8').close()
+        skript = os.path.join(tmp, 'krok.sh')
+        with open(skript, 'w', encoding='utf-8', newline='\n') as f:
+            f.write('git() { [ "$1 $2" = "rev-parse HEAD:obsah" ] && echo "$FALOSNY_STROM"; }\n' + self.skript)
+        env = dict(os.environ, GITHUB_OUTPUT=posix(vystup), FALOSNY_STROM='a' * 40,
+                   PATH=os.pathsep.join([os.environ.get('PATH', ''), os.path.dirname(bash)]))
+        p = subprocess.run([bash, '--noprofile', '--norc', '-eo', 'pipefail', posix(skript)], cwd=tmp, env=env,
+                           capture_output=True, encoding='utf-8', errors='replace', timeout=120)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        with open(vystup, encoding='utf-8') as f:
+            return f.read().splitlines()
+
+    def test_rovnaky_strom_netreba(self):
+        self.assertEqual(self.spusti('{"verzia": 1, "obsah_strom": "%s"}' % ('a' * 40)), ['treba=nie'])
+
+    def test_iny_strom_treba(self):
+        self.assertEqual(self.spusti('{"verzia": 1, "obsah_strom": "%s"}' % ('b' * 40)), ['treba=ano'])
+
+    def test_bez_stavu_alebo_poskodeny_treba(self):
+        self.assertEqual(self.spusti(None), ['treba=ano'])
+        self.assertEqual(self.spusti('{nie je json'), ['treba=ano'])
+        self.assertEqual(self.spusti('{"verzia": 1}'), ['treba=ano'])
 
 
 if __name__ == '__main__':
